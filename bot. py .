@@ -1,0 +1,189 @@
+import asyncio
+import hashlib
+import os
+import time
+import aiohttp
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+# --- НАСТРОЙКИ (впишите свои данные внутрь кавычек) ---
+BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬТЕ_ТОКЕН_ОТ_BOTFATHER")
+SMILE_UID = os.getenv("SMILE_UID", "ВСТАВЬТЕ_ВАШ_UID")
+SMILE_SECRET = os.getenv("SMILE_SECRET", "ВСТАВЬТЕ_ВАШ_СЕКРЕТНЫЙ_КЛЮЧ")
+
+# --- АДРЕСА API SMILE.ONE ---
+URL_PRODUCT_LIST = "https://smile.one"
+URL_CHECK_ROLE = "https://smile.one"
+URL_CREATE_ORDER = "https://smile.one"
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+
+class OrderState(StatesGroup):
+    waiting_for_user_id = State()
+    waiting_for_zone_id = State()
+    confirm_order = State()
+
+
+# --- ФУНКЦИЯ ПОДПИСИ SIGN ---
+def generate_sign(params: dict, secret: str) -> str:
+    sorted_keys = sorted(params.keys())
+    raw_string = "&".join(f"{k}={params[k]}" for k in sorted_keys) + f"&{secret}"
+    first_md5 = hashlib.md5(raw_string.encode("utf-8")).hexdigest()
+    return hashlib.md5(first_md5.encode("utf-8")).hexdigest()
+
+
+# --- ЗАПРОС К API SMILE.ONE ---
+async def smile_request(url: str, extra_params: dict):
+    payload = {
+        "uid": SMILE_UID,
+        "time": str(int(time.time())),
+        **extra_params,
+    }
+    payload["sign"] = generate_sign(payload, SMILE_SECRET)
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(url, json=payload) as resp:
+            return await resp.json()
+
+
+# --- КЛАВИАТУРЫ ---
+def main_menu_kb():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💎 Купить донат (Mobile Legends)", callback_data="game_mlbb")],
+            [InlineKeyboardButton(text="📋 Прайс-лист", callback_data="price_mlbb")],
+        ]
+    )
+
+
+# --- ОБРАБОТЧИКИ TELEGRAM ---
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "👋 Добро пожаловать в магазин игрового доната!\nВыберите действие:",
+        reply_markup=main_menu_kb(),
+    )
+
+
+@dp.callback_query(F.data == "price_mlbb")
+async def show_prices(callback: types.CallbackQuery):
+    await callback.answer("Загружаю актуальные цены...")
+    try:
+        data = await smile_request(URL_PRODUCT_LIST, {"product": "mobilelegends"})
+        if data.get("status") == 200:
+            items = data.get("product_list", [])
+            lines = ["📦 **Доступные пакеты:**\n"]
+            for item in items:
+                price = float(item["price"])
+                lines.append(f"• Пакет ID `{item['pid']}` — **{price}$**")
+            await callback.message.answer("\n".join(lines), parse_mode="Markdown")
+        else:
+            await callback.message.answer(f"⚠️ Ответ API: `{data}`", parse_mode="Markdown")
+    except Exception as e:
+        await callback.message.answer(f"⚠️ Ошибка подключения к API: `{e}`", parse_mode="Markdown")
+
+
+@dp.callback_query(F.data == "game_mlbb")
+async def start_purchase(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer("Введите ваш **User ID** (игровой ID):", parse_mode="Markdown")
+    await state.set_state(OrderState.waiting_for_user_id)
+    await callback.answer()
+
+
+@dp.message(OrderState.waiting_for_user_id)
+async def process_user_id(message: types.Message, state: FSMContext):
+    await state.update_data(user_id=message.text.strip())
+    await message.answer("Теперь введите **Zone ID** (ID сервера в скобках):", parse_mode="Markdown")
+    await state.set_state(OrderState.waiting_for_zone_id)
+
+
+@dp.message(OrderState.waiting_for_zone_id)
+async def process_zone_id(message: types.Message, state: FSMContext):
+    user_data = await state.get_data()
+    user_id = user_data["user_id"]
+    zone_id = message.text.strip()
+    await state.update_data(zone_id=zone_id)
+
+    await message.answer("⏳ Проверяю аккаунт в игре...")
+
+    try:
+        role_data = await smile_request(
+            URL_CHECK_ROLE,
+            {"product": "mobilelegends", "userid": user_id, "zoneid": zone_id},
+        )
+
+        if role_data.get("status") == 200:
+            nickname = role_data.get("username", "Неизвестно")
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Всё верно, перейти к оплате", callback_data="pay_confirm")],
+                    [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+                ]
+            )
+            await message.answer(
+                f"👤 Игрок найден!\n"
+                f"Никнейм: **{nickname}**\n"
+                f"ID: `{user_id} ({zone_id})`\n\n"
+                f"Подтвердите данные для продолжения:",
+                reply_markup=kb,
+                parse_mode="Markdown",
+            )
+            await state.set_state(OrderState.confirm_order)
+        else:
+            await message.answer(
+                f"❌ Аккаунт не найден или ошибка API: `{role_data}`\nПопробуйте снова через /start",
+                parse_mode="Markdown",
+            )
+            await state.clear()
+    except Exception as e:
+        await message.answer(f"⚠️ Ошибка запроса: `{e}`", parse_mode="Markdown")
+        await state.clear()
+
+
+@dp.callback_query(F.data == "pay_confirm", OrderState.confirm_order)
+async def process_payment(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "💳 Здесь будет ссылка на оплату.\n"
+        "После подтверждения платежа бот автоматически отправит донат через Smile.one."
+    )
+    await state.clear()
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cancel")
+async def cancel_order(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("Заказ отменен. Нажмите /start для возврата в меню.")
+    await callback.answer()
+
+
+# --- МИНИ-СЕРВЕР ДЛЯ БЕСПЛАТНОГО ХОСТИНГА (KOYEB / RENDER) ---
+async def health_check(request):
+    return web.Response(text="Bot is running!")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 8000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def main():
+    await start_web_server()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
